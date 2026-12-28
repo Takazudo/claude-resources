@@ -33,49 +33,177 @@ If the full run exceeds ~5 min (e2e), go dual-track: a quick script plus a full 
 
 ## 2. `scripts/run-b4push.sh`
 
-The script must **run every step even after a failure** (collect into `FAILURES`, report at the end, exit 1 if any) and isolate each step in a subshell.
+The script must **run every step even after a failure** (collect into `failures`, report at the end, exit 1 if any) and isolate each step in its own process. Cancellation stops the run.
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "$0")/.."
+exec python3 - <<'PYTHON'
+import ctypes
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
 
-START_TIME=$(date +%s)
-FAILURES=()
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+if sys.platform != "linux" or not Path("/proc/self/stat").is_file():
+    sys.exit("Unverified: this example requires Linux with procfs and child subreapers")
 
-step() { echo ""; echo "━━━━━━━━━━━━━━━━━━━━━━━━"; echo "▶ $1"; echo "━━━━━━━━━━━━━━━━━━━━━━━━"; }
-pass() { echo "✅ $1"; }
-fail() { echo "❌ $1"; FAILURES+=("$1"); }
+# Linux: adopt orphaned descendants even if they started a separate session.
+def adopt():
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "Cannot supervise descendants")
 
-# Machine-wide queue for heavy steps, shared by every agent session on this machine
-# (owner's ~/.claude or ~/.codex). Absent on CI and on teammates' machines → runs directly.
-heavy() {
-  local g="${HEAVY_GUARD:-}"
-  [ -n "$g" ] || for c in "$HOME/.claude/scripts/heavy-guard.sh" "$HOME/.codex/scripts/heavy-guard.sh"; do
-    [ -x "$c" ] && { g="$c"; break; }
-  done
-  if [ -n "$g" ] && [ -z "${CI:-}" ]; then "$g" -- "$@"; else "$@"; fi
-}
 
-step "Step 1/N: Code quality"
-if (cd "$ROOT_DIR" && pnpm check); then pass "Code quality"; else fail "Code quality"; fi
+def cleanup():
+    # Each generation becomes our direct children as its parents exit.
+    # A live, unreaped child cannot have its PID reused. No group-wide signals.
+    start = time.monotonic()
+    notified = set()
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid:
+            notified.discard(pid)
+            continue
+        elapsed = time.monotonic() - start
+        if elapsed > 8:
+            raise RuntimeError("Could not stop all owned processes")
+        for path in Path("/proc").iterdir():
+            if not path.name.isdecimal():
+                continue
+            pid = int(path.name)
+            try:
+                if os.waitpid(pid, os.WNOHANG) != (0, 0):
+                    notified.discard(pid)
+                elif elapsed >= 2:
+                    os.kill(pid, signal.SIGKILL)
+                elif pid not in notified:
+                    os.kill(pid, signal.SIGTERM)
+                    notified.add(pid)
+            except (ChildProcessError, ProcessLookupError):
+                continue
+        time.sleep(0.05)
 
-# ...more steps, same shape. Heavy ones (build + full test, e2e, cargo --workspace) go through heavy():
-step "Step N/N: E2E"
-if (cd "$ROOT_DIR" && heavy pnpm test:e2e); then pass "E2E"; else fail "E2E"; fi
 
-DURATION=$(( $(date +%s) - START_TIME ))
-echo ""; echo "SUMMARY (${DURATION}s)"
-if [ ${#FAILURES[@]} -eq 0 ]; then
-  echo "✅ All checks passed! Safe to push."
-else
-  echo "❌ ${#FAILURES[@]} check(s) failed:"
-  for f in "${FAILURES[@]}"; do echo "   - $f"; done
-  exit 1
-fi
+def ancestry():
+    # pnpm can leave an intermediate shell alive. Observe the entire launch chain.
+    pid = os.getppid()
+    chain = []
+    while pid > 1:
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+        except FileNotFoundError:
+            return None
+        if fields[0] == b"Z":
+            return None
+        chain.append((pid, fields[19]))
+        pid = int(fields[1])
+    return chain
+
+
+cancelled = 0
+def cancel(sig, frame):
+    global cancelled
+    cancelled = cancelled or 128 + sig
+
+
+signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+for sig in signals:
+    signal.signal(sig, cancel)
+adopt()
+launch = ancestry()
+owner = os.getpid()
+
+
+def finish(status):
+    # A cancellation received during poll, exit or cleanup wins over success.
+    for sig in signals:
+        signal.signal(sig, signal.SIG_DFL)
+    if os.getpid() == owner and (launch is None or ancestry() != launch):
+        sys.exit(143)
+    sys.exit(cancelled or status)
+
+
+def supervise(command):
+    adopt()
+    child = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.monotonic() + 1800
+    try:
+        while child.poll() is None:
+            if cancelled or os.getppid() != owner:
+                return cancelled or 143
+            if time.monotonic() >= deadline:
+                print("Heavy step timed out", file=sys.stderr)
+                return 124
+            time.sleep(0.05)
+        if child.returncode < 0:
+            cancel(-child.returncode, None)
+            return cancelled
+        return child.returncode
+    finally:
+        cleanup()
+
+
+def step(command):
+    # The outer runner can reap the whole tree if the inner supervisor dies.
+    # Send the command's unsigned exit byte separately. The supervisor's own
+    # wait status is reserved for cancellation or a supervision failure.
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if not pid:
+        os.close(read_fd)
+        code = supervise(command)
+        os.write(write_fd, bytes([code]))
+        os.close(write_fd)
+        finish(0)
+    os.close(write_fd)
+    try:
+        while True:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if cancelled or launch is None or ancestry() != launch:
+                cancel(signal.SIGTERM, None)
+                return cancelled
+            if done:
+                supervisor = os.waitstatus_to_exitcode(status)
+                if supervisor:
+                    sys.exit(128 - supervisor if supervisor < 0 else supervisor)
+                result = os.read(read_fd, 1)
+                if not result:
+                    sys.exit("Missing step result")
+                return result[0]
+            time.sleep(0.05)
+    finally:
+        os.close(read_fd)
+        cleanup()
+
+
+failures = []
+for name, command in [
+    ("Code quality", ["pnpm", "check"]),
+    # Add all other required checks here.
+    ("E2E", ["pnpm", "test:e2e"]),
+]:
+    if cancelled or launch is None or ancestry() != launch:
+        finish(cancelled or 143)
+    print("▶", name, flush=True)
+    code = step(command)
+    if cancelled:
+        finish(cancelled)
+    if code:
+        print(f"{name} exited {code}", file=sys.stderr)
+        failures.append(f"{name} exited {code}")
+if failures:
+    print(f"{len(failures)} check(s) failed", *failures)
+finish(int(bool(failures)))
+PYTHON
 ```
 
-**Wrap heavy steps in `heavy`, leave light ones bare.** Several agent sessions running b4push at once starve the machine of memory and turn suites red for non-code reasons; `heavy-guard.sh` queues them machine-wide and gates on available memory. Putting the call in the script — not in a skill's prose — means every caller is serialized without having to remember a rule, and the fail-open lookup keeps the repo usable for anyone without the guard. Do NOT wrap the whole script from outside or wrap lint / type-check / unit steps: a queued lint is wasted wall-clock. Never tune the suite itself (timeouts, workers) to fit one machine.
+Use the project's own process-tree supervisor if it already enforces cancellation and a deadline of 30 minutes or less per heavy step. The Linux cloud example above uses Python 3.9+, procfs and child subreapers. On other platforms use a project-native supervisor with equivalent process-tree cleanup, including detached workers. If unavailable, record the check as unverified and arrange verification on a supported runner. Run heavy steps sequentially. Preserve stricter limits, worker counts and browser isolation. Keep lint and unit tests separate.
 
 `chmod +x scripts/run-b4push.sh`, then add `"b4push": "./scripts/run-b4push.sh"` to package.json scripts.
 
@@ -107,7 +235,7 @@ Takes ~[duration]. All steps must pass.
 
 Identify the failed step, auto-fix what you can (`pnpm check:fix`, `pnpm lint:fix`, same under `doc/`), re-run `pnpm b4push`, report the final status.
 
-Heavy steps print a `heavy-guard: verdict=...` line. A queued step waits (no time limit) and starts by itself when the machine frees up — run `pnpm b4push` with `run_in_background: true` so the session is woken when it finishes, and never stop to ask the user to resume. Exit 75 (only with an explicit `--wait`) = the step never ran; re-run it. `ENV_SUSPECT` = failed while the machine was starved: rerun once; still red with no assertion / type / lint error in the output → defer that step to CI under a `deferred-verification` issue and report it as deferred, not passed. `FAIL` = real, fix it.
+Record the failed command, status and output. Never weaken tests. Report platform-bound or confirmed environmental failures as deferred only when the exact check will run in CI or on a suitable host and is tracked in a deferred-verification issue. Otherwise report it as unverified and stop before merging.
 ```
 
 ## 4. CI workflow (optional, GitHub, no CI yet)

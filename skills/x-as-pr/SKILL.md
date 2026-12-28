@@ -945,7 +945,7 @@ This step ensures that visual/UI changes are not just code-correct but render co
 
 Playwright work is serialized machine-wide by `$HOME/.claude/scripts/playwright-guard.sh` (automatic inside `/verify-ui` and `/headless-browser`). If a check fails with guard exit 75, another session holds the Playwright slot — wait and retry; never bypass the guard.
 
-Heavy local runs (b4push, e2e suites, long build + full test) are likewise serialized machine-wide — across sessions and Codex — by `$HOME/.claude/scripts/heavy-guard.sh -- <command>` (projects on the current `/dev-b4push` template self-guard). A queued run waits and starts by itself — run it with `run_in_background: true` so the session resumes on completion; never stop to ask the user. Exit 75 is contention, not a failure — re-run. On `verdict=ENV_SUSPECT` rerun once; still red with no broken expectation → defer the step to CI under a `deferred-verification` issue and report it as deferred, never as passed. Policy: [`skills/.shared/heavy-test-policy.md`](../.shared/heavy-test-policy.md).
+Run heavy checks sequentially within this workflow using the project commands (e.g. `pnpm b4push`). Keep per-step timeouts, process cleanup and platform limits. Follow `skills/.shared/heavy-test-policy.md` for evidence and deferral. Never count deferred checks as passed.
 
 ---
 
