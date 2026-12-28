@@ -48,6 +48,9 @@ import subprocess
 import sys
 import time
 
+if sys.platform != "linux" or not Path("/proc/self/stat").is_file():
+    sys.exit("Unverified: this example requires Linux with procfs and child subreapers")
+
 # Linux: adopt orphaned descendants even if they started a separate session.
 def adopt():
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
@@ -138,16 +141,27 @@ def supervise(command):
                 print("Heavy step timed out", file=sys.stderr)
                 return 124
             time.sleep(0.05)
-        return child.returncode if child.returncode >= 0 else 128 - child.returncode
+        if child.returncode < 0:
+            cancel(-child.returncode, None)
+            return cancelled
+        return child.returncode
     finally:
         cleanup()
 
 
 def step(command):
     # The outer runner can reap the whole tree if the inner supervisor dies.
+    # Send the command's unsigned exit byte separately. The supervisor's own
+    # wait status is reserved for cancellation or a supervision failure.
+    read_fd, write_fd = os.pipe()
     pid = os.fork()
     if not pid:
-        finish(supervise(command))
+        os.close(read_fd)
+        code = supervise(command)
+        os.write(write_fd, bytes([code]))
+        os.close(write_fd)
+        finish(0)
+    os.close(write_fd)
     try:
         while True:
             done, status = os.waitpid(pid, os.WNOHANG)
@@ -155,12 +169,16 @@ def step(command):
                 cancel(signal.SIGTERM, None)
                 return cancelled
             if done:
-                code = os.waitstatus_to_exitcode(status)
-                if code < 0 or code in (129, 130, 143):
-                    cancel(signal.SIGTERM, None)
-                return 128 - code if code < 0 else code
+                supervisor = os.waitstatus_to_exitcode(status)
+                if supervisor:
+                    sys.exit(128 - supervisor if supervisor < 0 else supervisor)
+                result = os.read(read_fd, 1)
+                if not result:
+                    sys.exit("Missing step result")
+                return result[0]
             time.sleep(0.05)
     finally:
+        os.close(read_fd)
         cleanup()
 
 
@@ -178,7 +196,7 @@ for name, command in [
         finish(cancelled)
     if code:
         print(f"{name} exited {code}", file=sys.stderr)
-        failures.append(name)
+        failures.append(f"{name} exited {code}")
 if failures:
     print(f"{len(failures)} check(s) failed", *failures)
 finish(int(bool(failures)))
