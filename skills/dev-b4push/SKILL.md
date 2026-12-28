@@ -47,22 +47,50 @@ step() { echo ""; echo "━━━━━━━━━━━━━━━━━━�
 pass() { echo "✅ $1"; }
 fail() { echo "❌ $1"; FAILURES+=("$1"); }
 
-# Machine-wide queue for heavy steps, shared by every agent session on this machine
-# (owner's ~/.claude or ~/.codex). Absent on CI and on teammates' machines → runs directly.
-heavy() {
-  local g="${HEAVY_GUARD:-}"
-  [ -n "$g" ] || for c in "$HOME/.claude/scripts/heavy-guard.sh" "$HOME/.codex/scripts/heavy-guard.sh"; do
-    [ -x "$c" ] && { g="$c"; break; }
-  done
-  if [ -n "$g" ] && [ -z "${CI:-}" ]; then "$g" -- "$@"; else "$@"; fi
+# Bound each heavy step independently, including its subprocesses.
+bounded() {
+  python3 - "$@" <<'PYTHON'
+import os, signal, subprocess, sys, time
+
+cancelled = None
+def cancel(sig, frame):
+    global cancelled
+    cancelled = sig
+
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(sig, cancel)
+parent = os.getppid()
+child = subprocess.Popen(sys.argv[1:], start_new_session=True, stdin=subprocess.DEVNULL)
+deadline = time.monotonic() + 1800
+try:
+    while child.poll() is None:
+        if cancelled or os.getppid() != parent:
+            sys.exit(128 + (cancelled or signal.SIGTERM))
+        if time.monotonic() >= deadline:
+            print("Heavy step timed out", file=sys.stderr)
+            sys.exit(124)
+        time.sleep(0.2)
+    sys.exit(child.returncode if child.returncode >= 0 else 128 - child.returncode)
+finally:
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        for _ in range(100):
+            child.poll()
+            os.killpg(child.pid, 0)
+            time.sleep(0.1)
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    child.wait()
+PYTHON
 }
 
 step "Step 1/N: Code quality"
 if (cd "$ROOT_DIR" && pnpm check); then pass "Code quality"; else fail "Code quality"; fi
 
-# ...more steps, same shape. Heavy ones (build + full test, e2e, cargo --workspace) go through heavy():
+# ...more steps, same shape. Heavy ones (build + full test, e2e, cargo --workspace) use bounded():
 step "Step N/N: E2E"
-if (cd "$ROOT_DIR" && heavy pnpm test:e2e); then pass "E2E"; else fail "E2E"; fi
+if (cd "$ROOT_DIR" && bounded pnpm test:e2e); then pass "E2E"; else fail "E2E"; fi
 
 DURATION=$(( $(date +%s) - START_TIME ))
 echo ""; echo "SUMMARY (${DURATION}s)"
@@ -75,7 +103,7 @@ else
 fi
 ```
 
-**Wrap heavy steps in `heavy`, leave light ones bare.** Several agent sessions running b4push at once starve the machine of memory and turn suites red for non-code reasons; `heavy-guard.sh` queues them machine-wide and gates on available memory. Putting the call in the script — not in a skill's prose — means every caller is serialized without having to remember a rule, and the fail-open lookup keeps the repo usable for anyone without the guard. Do NOT wrap the whole script from outside or wrap lint / type-check / unit steps: a queued lint is wasted wall-clock. Never tune the suite itself (timeouts, workers) to fit one machine.
+Use the project's own process-tree supervisor if it already enforces cancellation and a deadline of 30 minutes or less per heavy step. Otherwise the POSIX example above needs Python 3. Run heavy steps sequentially. Preserve stricter limits, worker counts and browser isolation. Keep lint and unit tests separate.
 
 `chmod +x scripts/run-b4push.sh`, then add `"b4push": "./scripts/run-b4push.sh"` to package.json scripts.
 
@@ -107,7 +135,7 @@ Takes ~[duration]. All steps must pass.
 
 Identify the failed step, auto-fix what you can (`pnpm check:fix`, `pnpm lint:fix`, same under `doc/`), re-run `pnpm b4push`, report the final status.
 
-Heavy steps print a `heavy-guard: verdict=...` line. A queued step waits (no time limit) and starts by itself when the machine frees up — run `pnpm b4push` with `run_in_background: true` so the session is woken when it finishes, and never stop to ask the user to resume. Exit 75 (only with an explicit `--wait`) = the step never ran; re-run it. `ENV_SUSPECT` = failed while the machine was starved: rerun once; still red with no assertion / type / lint error in the output → defer that step to CI under a `deferred-verification` issue and report it as deferred, not passed. `FAIL` = real, fix it.
+Record the failed command, status and output. Never weaken tests. Report platform-bound or confirmed environmental failures as deferred only when the exact check will run in CI or on a suitable host and is tracked in a deferred-verification issue. Otherwise report it as unverified and stop before merging.
 ```
 
 ## 4. CI workflow (optional, GitHub, no CI yet)
