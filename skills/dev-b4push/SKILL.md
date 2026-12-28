@@ -33,77 +33,159 @@ If the full run exceeds ~5 min (e2e), go dual-track: a quick script plus a full 
 
 ## 2. `scripts/run-b4push.sh`
 
-The script must **run every step even after a failure** (collect into `FAILURES`, report at the end, exit 1 if any) and isolate each step in a subshell.
+The script must **run every step even after a failure** (collect into `failures`, report at the end, exit 1 if any) and isolate each step in its own process. Cancellation stops the run.
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "$0")/.."
+exec python3 - <<'PYTHON'
+import ctypes
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
 
-START_TIME=$(date +%s)
-FAILURES=()
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# Linux: adopt orphaned descendants even if they started a separate session.
+def adopt():
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "Cannot supervise descendants")
 
-step() { echo ""; echo "━━━━━━━━━━━━━━━━━━━━━━━━"; echo "▶ $1"; echo "━━━━━━━━━━━━━━━━━━━━━━━━"; }
-pass() { echo "✅ $1"; }
-fail() { echo "❌ $1"; FAILURES+=("$1"); }
 
-# Bound each heavy step independently, including its subprocesses.
-bounded() {
-  python3 - "$@" <<'PYTHON'
-import os, signal, subprocess, sys, time
+def cleanup():
+    # Each generation becomes our direct children as its parents exit.
+    # A live, unreaped child cannot have its PID reused. No group-wide signals.
+    start = time.monotonic()
+    notified = set()
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid:
+            notified.discard(pid)
+            continue
+        elapsed = time.monotonic() - start
+        if elapsed > 8:
+            raise RuntimeError("Could not stop all owned processes")
+        for path in Path("/proc").iterdir():
+            if not path.name.isdecimal():
+                continue
+            pid = int(path.name)
+            try:
+                if os.waitpid(pid, os.WNOHANG) != (0, 0):
+                    notified.discard(pid)
+                elif elapsed >= 2:
+                    os.kill(pid, signal.SIGKILL)
+                elif pid not in notified:
+                    os.kill(pid, signal.SIGTERM)
+                    notified.add(pid)
+            except (ChildProcessError, ProcessLookupError):
+                continue
+        time.sleep(0.05)
 
-cancelled = None
+
+def ancestry():
+    # pnpm can leave an intermediate shell alive. Observe the entire launch chain.
+    pid = os.getppid()
+    chain = []
+    while pid > 1:
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+        except FileNotFoundError:
+            return None
+        if fields[0] == b"Z":
+            return None
+        chain.append((pid, fields[19]))
+        pid = int(fields[1])
+    return chain
+
+
+cancelled = 0
 def cancel(sig, frame):
     global cancelled
-    cancelled = sig
+    cancelled = cancelled or 128 + sig
 
-for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+
+signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+for sig in signals:
     signal.signal(sig, cancel)
-parent = os.getppid()
-child = subprocess.Popen(sys.argv[1:], start_new_session=True, stdin=subprocess.DEVNULL)
-deadline = time.monotonic() + 1800
-try:
-    while child.poll() is None:
-        if cancelled or os.getppid() != parent:
-            sys.exit(128 + (cancelled or signal.SIGTERM))
-        if time.monotonic() >= deadline:
-            print("Heavy step timed out", file=sys.stderr)
-            sys.exit(124)
-        time.sleep(0.2)
-    sys.exit(child.returncode if child.returncode >= 0 else 128 - child.returncode)
-finally:
+adopt()
+launch = ancestry()
+owner = os.getpid()
+
+
+def finish(status):
+    # A cancellation received during poll, exit or cleanup wins over success.
+    for sig in signals:
+        signal.signal(sig, signal.SIG_DFL)
+    if os.getpid() == owner and (launch is None or ancestry() != launch):
+        sys.exit(143)
+    sys.exit(cancelled or status)
+
+
+def supervise(command):
+    adopt()
+    child = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.monotonic() + 1800
     try:
-        os.killpg(child.pid, signal.SIGTERM)
-        for _ in range(100):
-            child.poll()
-            os.killpg(child.pid, 0)
-            time.sleep(0.1)
-        os.killpg(child.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    child.wait()
+        while child.poll() is None:
+            if cancelled or os.getppid() != owner:
+                return cancelled or 143
+            if time.monotonic() >= deadline:
+                print("Heavy step timed out", file=sys.stderr)
+                return 124
+            time.sleep(0.05)
+        return child.returncode if child.returncode >= 0 else 128 - child.returncode
+    finally:
+        cleanup()
+
+
+def step(command):
+    # The outer runner can reap the whole tree if the inner supervisor dies.
+    pid = os.fork()
+    if not pid:
+        finish(supervise(command))
+    try:
+        while True:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if cancelled or launch is None or ancestry() != launch:
+                cancel(signal.SIGTERM, None)
+                return cancelled
+            if done:
+                code = os.waitstatus_to_exitcode(status)
+                if code < 0 or code in (129, 130, 143):
+                    cancel(signal.SIGTERM, None)
+                return 128 - code if code < 0 else code
+            time.sleep(0.05)
+    finally:
+        cleanup()
+
+
+failures = []
+for name, command in [
+    ("Code quality", ["pnpm", "check"]),
+    # Add all other required checks here.
+    ("E2E", ["pnpm", "test:e2e"]),
+]:
+    if cancelled or launch is None or ancestry() != launch:
+        finish(cancelled or 143)
+    print("▶", name, flush=True)
+    code = step(command)
+    if cancelled:
+        finish(cancelled)
+    if code:
+        print(f"{name} exited {code}", file=sys.stderr)
+        failures.append(name)
+if failures:
+    print(f"{len(failures)} check(s) failed", *failures)
+finish(int(bool(failures)))
 PYTHON
-}
-
-step "Step 1/N: Code quality"
-if (cd "$ROOT_DIR" && pnpm check); then pass "Code quality"; else fail "Code quality"; fi
-
-# ...more steps, same shape. Heavy ones (build + full test, e2e, cargo --workspace) use bounded():
-step "Step N/N: E2E"
-if (cd "$ROOT_DIR" && bounded pnpm test:e2e); then pass "E2E"; else fail "E2E"; fi
-
-DURATION=$(( $(date +%s) - START_TIME ))
-echo ""; echo "SUMMARY (${DURATION}s)"
-if [ ${#FAILURES[@]} -eq 0 ]; then
-  echo "✅ All checks passed! Safe to push."
-else
-  echo "❌ ${#FAILURES[@]} check(s) failed:"
-  for f in "${FAILURES[@]}"; do echo "   - $f"; done
-  exit 1
-fi
 ```
 
-Use the project's own process-tree supervisor if it already enforces cancellation and a deadline of 30 minutes or less per heavy step. Otherwise the POSIX example above needs Python 3. Run heavy steps sequentially. Preserve stricter limits, worker counts and browser isolation. Keep lint and unit tests separate.
+Use the project's own process-tree supervisor if it already enforces cancellation and a deadline of 30 minutes or less per heavy step. The Linux cloud example above uses Python 3.9+, procfs and child subreapers. On other platforms use a project-native supervisor with equivalent process-tree cleanup, including detached workers. If unavailable, record the check as unverified and arrange verification on a supported runner. Run heavy steps sequentially. Preserve stricter limits, worker counts and browser isolation. Keep lint and unit tests separate.
 
 `chmod +x scripts/run-b4push.sh`, then add `"b4push": "./scripts/run-b4push.sh"` to package.json scripts.
 
