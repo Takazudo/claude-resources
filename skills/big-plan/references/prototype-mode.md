@@ -183,15 +183,8 @@ Screenshot every variant at the breakpoints the surface actually has (~390 / ~76
 each state the toggle exposes, on **worst-case content** — longest title, longest list, near-empty
 group — not the page top. Use `/headless-browser` for a one-off pass; for a set you will re-shoot
 every round, write a small `shoot.mjs` in the dir (Playwright element screenshots of each `.frame`
-→ `shots/`) so re-capture is one command. **A hand-written `shoot.mjs` is not guarded for you** —
-the machine-wide serialization is automatic only inside `/headless-browser` and `/verify-ui`, so
-launch yours through the semaphore explicitly:
-
-```bash
-bash "$HOME/.claude/scripts/playwright-guard.sh" --wait 300 -- node shoot.mjs
-```
-
-On guard exit 75 another session holds the slot; wait and retry, never bypass it.
+→ `shots/`) so re-capture is one command. Run `node shoot.mjs` from that directory.
+Run browser checks sequentially within this workflow using the project commands. Keep worker limits, trace settings, assertions and deadlines. Close only this run’s browser sessions on success, failure or interruption. Report nonzero exits as failures.
 
 **Then read every PNG yourself before showing anything.** This is not optional and it is not
 politeness: a variant that rendered blank, overflowed, or lost its layout looks fine in the file

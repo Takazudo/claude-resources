@@ -1,22 +1,14 @@
 #!/usr/bin/env bash
 #
-# playwright-guard.sh — machine-wide N-slot semaphore serializing Playwright /
-# browser-automation work across concurrent Claude Code sessions.
+# Legacy local compatibility for callers that explicitly request a shared lock.
+# Routine browser commands no longer require this helper or any environment marker.
+# Retain the old interface for existing local integrations only.
 #
-# Purpose
-#   Two sessions launching Playwright-heavy testing at the same time thrash the
-#   machine (one Chromium + trace/snapshot pipeline each) and end up waiting on
-#   each other anyway. /x-wt-teams serializes browser checks only WITHIN one run;
-#   nothing coordinates ACROSS sessions. This guard is the cross-session queue —
-#   the same shape as codex-guard.sh, which solved this for codex launches.
-#
-# Usage — wrap mode (preferred: lock spans exactly one command)
+# Legacy wrap mode
 #   playwright-guard.sh [--slots N] [--wait SECS] -- <command...>
 #
 #   Acquires a slot, runs the command, releases on exit. The command runs with
-#   PW_GUARD_HELD=1 exported so nested guarded scripts (headless-check.js,
-#   verify-styles.mjs auto-guard) skip re-acquiring — with the 1-slot default a
-#   nested acquire would deadlock against its own parent until timeout.
+#   PW_GUARD_HELD=1 exported for older nested callers that understand it.
 #
 # Usage — session mode (for Playwright CLI's persistent open→close browser
 #   sessions that span multiple separate shell invocations)
@@ -31,12 +23,6 @@
 #   `release` of an already-dead holder just cleans up its pid file. If acquire
 #   ran unguarded (no lock backend), it prints NOTHING on stdout — callers must
 #   treat empty output as "no lock taken, nothing to release".
-#
-#   While holding a session lock, run browser commands with PW_GUARD_HELD=1
-#   exported — auto-guarded scripts (headless-check.js, verify-styles.mjs) run
-#   in fresh shells that don't inherit it, and with the 1-slot default an
-#   unmarked nested acquire deadlocks against the session's own holder until
-#   --wait expires (exit 75 that looks like another session's contention).
 #
 # Options / env
 #   --slots N   Concurrent slots (default: env PW_GUARD_SLOTS, else 1 — a strict
@@ -319,7 +305,7 @@ if [ "$MODE" = "acquire" ]; then
   echo "started=$(date +%s) ttl=${TTL}" > "$PW_GUARD_DIR/session-$HOLDER_PID.pid"
   echo "$HOLDER_PID"
   echo "playwright-guard: session lock held by PID $HOLDER_PID (auto-expires in ${TTL}s; release with: bash \$HOME/.claude/scripts/playwright-guard.sh release $HOLDER_PID)" >&2
-  echo "playwright-guard: run your browser commands with PW_GUARD_HELD=1 exported — otherwise auto-guarded scripts deadlock against this session's own lock" >&2
+  echo "playwright-guard: legacy session lock only. Release this holder when finished." >&2
   # Close our fd 200 so ONLY the holder pins the slot.
   exec 200>&-
   exit 0
