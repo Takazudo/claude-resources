@@ -943,7 +943,7 @@ After the review step (`/code-review` or `/deep-review`) is complete and fixes a
 
 This step ensures that visual/UI changes are not just code-correct but render correctly in the browser. Skip if the changes are purely backend or non-visual.
 
-Playwright work is serialized machine-wide by `$HOME/.claude/scripts/playwright-guard.sh` (automatic inside `/verify-ui` and `/headless-browser`). If a check fails with guard exit 75, another session holds the Playwright slot — wait and retry; never bypass the guard.
+Run browser checks sequentially within this workflow using the project commands. Keep worker limits, trace settings, assertions and deadlines. Close only this run’s browser sessions on success, failure or interruption. Report nonzero exits as failures.
 
 Run heavy checks sequentially within this workflow using the project commands (e.g. `pnpm b4push`). Keep per-step timeouts, process cleanup and platform limits. Follow `skills/.shared/heavy-test-policy.md` for evidence and deferral. Never count deferred checks as passed.
 

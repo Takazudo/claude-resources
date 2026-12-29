@@ -29,7 +29,7 @@ Detail lives in `references/` so this file stays a workflow spine. Open the rele
 - **`references/codex-handoff.md`** — the `-toco` / `--to-codex` Codex hand-off, shared with `/x-as-pr`: the command shape, the `$`-prefix rule, the script's exit codes, and submit-only-under-`-a`.
 - **`references/claude-handoff.md`** — the `-tocl` / `--to-claude` hand-off to a FRESH Claude Code session, shared with `/x-as-pr`: the fresh-context motivation, the argv mechanism, the directory-trust prompt, and the script's exit codes.
 - **`references/repo-scaffold.md`** — one-time per-repo setup of the worktree push guard (pre-push hook + installer + lefthook + CLAUDE.md section; assets in `assets/wt-dev/`). Read when the user asks to scaffold wt-dev / install the push guard / prepare a repo for `/x-wt-teams`. Formerly `/dev-scaffold-wt-dev`.
-- **`references/resource-coordination.md`** — Playwright / browser isolation rule, sequential project checks + deferral policy, the machine-wide cross-session `playwright-guard.sh` queue, and port-binding `flock` rule (full patterns).
+- **`references/resource-coordination.md`** — Playwright / browser isolation rule, sequential project checks + deferral policy, and port-binding `flock` rule (full patterns).
 
 ## !! CRITICAL — ROOT PR TARGET BRANCH RULE !!
 
@@ -80,7 +80,7 @@ These rules apply to the manager session and are carried into child agent prompt
 
 ## Resource Coordination — top-level summary
 
-**Playwright / browser tools**: Neither manager nor child agents may invoke `/headless-browser`, `/verify-ui`, or any Playwright / Chrome DevTools-backed tool directly. Every browser check is dispatched to a fresh disposable Opus subagent (one alive at a time, sequential only, killed on return). Across sessions, Playwright work additionally queues on the machine-wide `playwright-guard.sh` semaphore (automatic inside `/headless-browser` and `/verify-ui`; guard timeout exit 75 = another session is running browser work — wait/retry, never bypass).
+**Playwright / browser tools**: Neither manager nor child agents may invoke `/headless-browser`, `/verify-ui`, or any Playwright / Chrome DevTools-backed tool directly. Every browser check is dispatched to a fresh disposable Opus subagent (one alive at a time, sequential only, killed on return). Keep the same isolation and cleanup on cloud runners.
 
 **Heavy / port-based tests**: Child agents must NOT run full e2e / integration suites, long builds, or hold a dev server (`pnpm dev` etc.) open for verification. Children commit + report back; the manager runs these sequentially on the merged base. Legitimate short port-binding work uses `flock` on `/tmp/x-wt-teams-<repo>-locks/port-<N>.lock`. Follow [the heavy-test policy](../.shared/heavy-test-policy.md) for timeouts and deferred checks.
 
